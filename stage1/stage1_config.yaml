@@ -1,0 +1,152 @@
+data:
+  # 标签与图片路径（使用 testmodel 1229 下的数据）
+  csv_path: D:/deeplearning/testmodel 1229/data/Labels/all_metrics_utf8.csv
+  train_csv: null
+  val_csv: null
+  images_dir: D:/deeplearning/testmodel 1229/data/images_256
+  val_ratio: 0.2
+  seed: 42
+
+model:
+  backbone: vit_base_patch16_224
+  pretrained: true
+
+train:
+  epochs: 20
+  batch_size: 128
+  lr: 1e-3
+  weight_decay: 1e-2
+  grad_clip: 1.0
+  use_amp: true
+  accumulation_steps: 1
+  num_workers: 6
+  pin_memory: ture
+  prefetch_factor: 1
+  persistent_workers: false
+  #warmup_epochs: 2          # 线性预热轮数（0 表示不开启）
+  early_stop_patience: 5    # 早停耐心值（连续多少轮无提升后停止，0 表示不开启）
+
+log:
+  device: cuda
+  save_dir: ./checkpoints
+  log_dir: ./logs
+
+# ================= 11 指标与映射 =================
+metrics_11:
+  - green_view_ratio
+  - sky_openness
+  - water_openness
+  - artificial_element_ratio
+  - plant_layering
+  - visual_entropy_norm
+  - colour_entropy_norm
+  - rms_contrast
+  - brightness
+  - saturation
+  - color_density
+
+col2zh:
+  # 11 metrics
+  green_view_ratio: 绿视率
+  sky_openness: 天空开敞度
+  water_openness: 水体开阔度
+  artificial_element_ratio: 人工要素率
+  plant_layering: 植物层次
+  visual_entropy_norm: 归一化视觉熵
+  colour_entropy_norm: 归一化色彩熵
+  rms_contrast: 均方根对比度
+  brightness: 亮度
+  saturation: 饱和度
+  color_density: 颜色密度
+
+  # legacy 5 metrics（兼容旧 CSV）
+  green_view: 绿视率
+  habitat_diversity: 生境多样性
+  natural_element: 自然要素率
+
+# ================= 每个指标的动态训练配置 =================
+# 阶段一逻辑：全局冻结主干 (freeze_backbone: true)，大油门训练 11 个头
+metric_configs:
+  green_view_ratio:
+    # 如不提供单指标 csv_path，将使用 data.csv_path 的全量 CSV 进行训练/验证划分
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/green_view_ratio_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true
+
+  sky_openness:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/sky_openness_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true
+
+  water_openness:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/water_openness_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true
+
+  artificial_element_ratio:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/artificial_element_ratio_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true
+
+  plant_layering:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/plant_layering_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true
+
+  color_density:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/color_density_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  brightness:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/brightness_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  rms_contrast:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/rms_contrast_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  saturation:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/saturation_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  colour_entropy_norm:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/colour_entropy_norm_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  visual_entropy_norm:
+    csv_path: D:/deeplearning/testmodel 1229/data/Labels/metrics_stage1_clean/visual_entropy_norm_stage1.csv
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: false
+    freeze_backbone: true
+
+  default:
+    lr_scale: 1
+    loss_type: smooth_l1
+    use_color_jitter: true
+    freeze_backbone: true

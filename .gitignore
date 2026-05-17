@@ -1,0 +1,23 @@
+# 剔除整个 data 文件夹及其所有内容
+.idea/
+# 剔除所有的缓存文件夹
+__pycache__/
+
+# 剔除所有存放日志的文件夹
+logs/
+checkpoints/
+backup/
+.venv/
+logs_joint/
+logs_transfer/
+logs_contrast/
+models/
+testdata/
+gradcam_results/
+logic/
+*.xlsx
+*.md
+*.png
+*.jpg
+checkpoints_contrast/
+checkpoints_transfer/

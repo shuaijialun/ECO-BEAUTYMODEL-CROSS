@@ -1,0 +1,12 @@
+model:
+  backbone: vit_base_patch16_224
+  pretrained: false
+  num_classes: 5
+  beauty_hidden_dim: 256
+  beauty_dropout: 0.1
+
+# 类似 stage3：用配置控制训练哪些层
+policy:
+  train_backbone: false
+  train_classifier: true
+

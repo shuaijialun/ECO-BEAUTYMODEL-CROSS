@@ -1,0 +1,9 @@
+控制台：run_joint.py
+训练器：trainer_stage2.py（训练 / 验证 / 保存 / history）
+数据层：data_stage2.py（CSV、可选 MTL 标签合并、DataLoader、loss 权重映射）
+配置层：config_stage2.py（YAML -> Stage2Cfg）
+以后你要改哪一块：
+想改 训练策略（比如损失怎么算、怎么 early stop）：改 trainer_stage2.py
+想改 数据/指标/label（总表自动划分 train/val、或 attach MTL）：改 data_stage2.py + yaml 中 auto_split_from_csv / attach_mtl_labels
+想改 路径、超参数、开关：改 stage2_config.yaml + config_stage2.py（如果加新字段）
+想改 整体流程或打印信息：改 run_joint.py

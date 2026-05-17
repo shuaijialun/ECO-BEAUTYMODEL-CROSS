@@ -1,0 +1,69 @@
+data:
+  # prepare_mtl_labels.py 输出的 MTL 总表（11 维已按 Stage1 pkl 变换）
+  csv_path: D:/deeplearning/testmodel 1229/data/Labels/mtl_stage2_ready.csv
+  # 仅有一张总表时：设为 true，将忽略下方 train_csv/val_csv，在 log_dir 自动生成 stage2_auto_train/val.csv
+  auto_split_from_csv: true
+  val_ratio: 0.2
+  split_dropna_metrics: true
+  # 阶段一划分（auto_split=false 时使用）；若 attach_mtl_labels=true，则用 csv_path 覆盖其中 11 维标签
+  train_csv: logs_joint/stage2_train_split.csv
+  val_csv: logs_joint/stage2_val_split.csv
+  images_dir: D:/deeplearning/testmodel 1229/data/images_256
+  seed: 42
+  # true：从 csv_path 按图片路径合并 11 维标签到 train/val（仅传输，不再变换）；与 auto_split 互斥（auto_split 时会忽略）
+  attach_mtl_labels: true
+  # true：标签已是 0~1 语义，不做 max_abs 量纲估计（日志用全 1）；可与 attach 同时为 true
+  preprocessed_labels: true
+
+model:
+  backbone: vit_base_patch16_224
+  # 是否再加载 ImageNet 预训练权重；阶段二通常从阶段一权重继续训练，因此这里固定为 false
+  pretrained: false
+  # 阶段一融合后的多指标权重
+  resume: checkpoints\pretrain_all_metrics_merged.pth
+  # 阶段二是否冻结 backbone（true=只训 11 个头，false=全参数联合微调）
+  freeze_backbone: false
+
+train:
+  epochs: 50
+  # ViT-B 全参 + 11 头 + EMA 双份权重易 OOM；显存紧请再降 batch_size 或设 use_ema: false
+  batch_size: 32
+  # AdamW 分层学习率（仅 freeze_backbone=false 时两组；true 时仅 metric_heads 使用 lr_metric_heads）
+  lr_backbone: 1.0e-5
+  lr_metric_heads: 1.0e-4
+  # 若只写 lr: 1e-5 则 backbone 与 heads 共用该值（兼容旧配置）
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  use_amp: true
+  # 梯度累加：等效 batch ≈ batch_size × accumulation_steps（原 128 可 32×4）
+  accumulation_steps: 2
+  num_workers: 4
+  warmup_epochs: 2          # 预热轮数
+  use_color_jitter: false   # 训练阶段是否使用 ColorJitter 数据增强
+  use_ema: true          # 是否启用 EMA 权重平滑
+  ema_decay: 0.90          # EMA 衰减系数，越接近 1 越平滑
+  early_stop_enabled: true  # 是否启用早停（按验证集总 loss）
+  early_stop_patience: 15   # 连续多少个 epoch 无提升后停止
+
+  # loss 函数类型（与 run_joint.py criterion 选择保持一致）
+  loss_fn: smooth_l1
+
+  # Loss 调音台：对 11 个指标分别设置损失权重（默认全 1.0，目前倒数权重计算）
+  loss_weights:
+    green_view_ratio: 0.7326
+    sky_openness: 1.0846
+    water_openness: 0.8716
+    artificial_element_ratio: 0.6653
+    plant_layering: 0.8170
+    visual_entropy_norm: 0.9113
+    colour_entropy_norm: 0.8597
+    rms_contrast: 1.3526
+    brightness: 1.4141
+    saturation: 1.1931
+    color_density: 1.0980
+
+log:
+  device: cuda
+  save_dir: ./checkpoints
+  log_dir: ./logs_joint
+

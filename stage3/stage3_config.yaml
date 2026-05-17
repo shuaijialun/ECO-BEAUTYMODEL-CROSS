@@ -1,0 +1,88 @@
+# 阶段三：Concept Bottleneck（图 → 冻结阶段二 backbone+11 头 → 可训练五分类头）
+# 配置与 stage3/config_stage3.py 默认值一致；以下字段请与 stage2/stage2_config.yaml 对齐后修改本文件。
+
+data:
+  seed: 42
+  # 指标名列顺序须与 stage2 train.loss_weights 键顺序一致（仅用于核对 model.num_metrics=11）
+  metric_cols:
+    - green_view_ratio
+    - sky_openness
+    - water_openness
+    - artificial_element_ratio
+    - plant_layering
+    - visual_entropy_norm
+    - colour_entropy_norm
+    - rms_contrast
+    - brightness
+    - saturation
+    - color_density
+  csv_path: testdata/eco-scoring-train.csv
+  auto_split_from_csv: true
+  stratified_holdout: true
+  train_csv: testdata/train.csv
+  val_csv: testdata/val.csv
+  val_ratio: 0.2
+  split_dropna_label: true
+  # 建议与 stage2 data.images_dir 使用同一图片根目录（分辨率需与 ViT-224 输入一致）
+  images_dir: testdata/eco-scoring_images
+  image_path_col: image_path
+  drop_missing_images: true
+  label_col: score
+  num_classes: 5
+  label_offset: 1
+  k_folds: 5
+  stratified_kfold: true
+  class_names:
+    - 很差
+    - 较差
+    - 一般
+    - 较好
+    - 很好
+
+model:
+  # 须与 stage2 model.backbone 一致
+  backbone: vit_base_patch16_224
+  pretrained: false
+  # 阶段二训练产物：与 stage2 log.save_dir 下 joint_best.pth 路径一致（默认 ./checkpoints/joint_best.pth）
+  resume: ./checkpoints/joint_best.pth
+  num_metrics: 11
+  beauty_hidden_dim: 128
+  beauty_dropout: 0.1
+
+train:
+  epochs: 100
+  batch_size: 128
+  lr: 1.0e-3
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  use_amp: false
+  accumulation_steps: 1
+  num_workers: 4
+  # num_workers>0 时生效：DataLoader 跨 epoch 保持 worker 进程（Windows 调试可设 false）
+  persistent_workers: true
+  # 与 stage2 train.use_color_jitter 对齐时可同 true/false
+  use_color_jitter: false
+  lr_plateau_factor: 0.5
+  lr_plateau_patience: 5
+  lr_plateau_min: 1.0e-4
+  early_stop_enabled: true
+  # best 权重：QWK 超 early_stop_qwk_tolerance 提升，或 QWK 持平且 val_loss 下降 → 保存 best
+  # 早停计数：每 epoch 若 val_loss 创训练以来全局最低或 QWK 创全局最高（棘轮，与 dual-best 解耦）则清零；否则累加至 patience
+  early_stop_patience: 15
+  early_stop_qwk_tolerance: 0.001
+  # 交叉熵类别权重：省略或 null 则为各类等权（默认）
+  ce_label_smoothing: 0.1
+  # 每 N 个 epoch 额外存一份快照（0=关闭），文件名如 stage3_cbm_epoch0005.pth
+  save_every_epochs: 0
+  # true：直接续训 *_last.pth，不询问。false：单次划分每任务问一次；K 折只在整次 CV 开始前问一次（脚本加 --non-interactive 则不问）
+  resume_stage3_from_last: false
+
+log:
+  device: cuda
+  # 阶段三专用输出目录（与阶段二 ./checkpoints、./logs_joint 区分）
+  save_dir: ./checkpoints_transfer
+  log_dir: ./logs_transfer
+  # 启动时将当前 YAML 复制到 save_dir，便于复现实验
+  save_config_snapshot: true
+  # TensorBoard 标量写入 log_dir/tensorboard/（K 折时为 tensorboard/fold1 …）
+  use_tensorboard: true
