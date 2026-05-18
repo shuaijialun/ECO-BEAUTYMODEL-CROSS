@@ -1,0 +1,2 @@
+python "stage3_Ordinal Classification\run_ordinal.py" --config "stage3_Ordinal Classification\stage3_ordinal_config.yaml"
+python "stage3_Ordinal Classification\predict_ordinal.py" --image path\to\image.jpg

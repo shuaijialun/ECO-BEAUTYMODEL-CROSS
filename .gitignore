@@ -19,5 +19,7 @@ logic/
 *.md
 *.png
 *.jpg
+*.pth
+*.csv
 checkpoints_contrast/
 checkpoints_transfer/

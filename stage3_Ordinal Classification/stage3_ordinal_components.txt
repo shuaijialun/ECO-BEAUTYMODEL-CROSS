@@ -1,0 +1,391 @@
+Stage3 Ordinal Classification Components
+========================================
+
+This document records the main parameters, model components, loss, optimizer,
+scheduler, checkpoint policy, and evaluation metrics used by the ordinal Stage3
+Concept Bottleneck Model.
+
+
+1. Task Definition
+------------------
+Task:
+  Image ordinal classification for ecological image scores.
+
+Target label:
+  CSV column: Ordinal_Label
+  Original label range: 1, 2, 3, 4, 5
+  Internal label index: y = Ordinal_Label - label_offset
+  Default label_offset: 1
+  Internal range: 0, 1, 2, 3, 4
+
+Ordinal encoding:
+  The 5-class ordinal task is converted into 4 binary threshold tasks:
+    threshold 1: score > 1
+    threshold 2: score > 2
+    threshold 3: score > 3
+    threshold 4: score > 4
+
+  For internal label y in {0,1,2,3,4}, the level target is:
+    levels[k] = 1 if y > k else 0, for k = 0,1,2,3
+
+  Examples:
+    score 1 -> y=0 -> [0, 0, 0, 0]
+    score 2 -> y=1 -> [1, 0, 0, 0]
+    score 3 -> y=2 -> [1, 1, 0, 0]
+    score 4 -> y=3 -> [1, 1, 1, 0]
+    score 5 -> y=4 -> [1, 1, 1, 1]
+
+
+2. Data Configuration
+---------------------
+Default files:
+  train_csv: train_set.csv
+  val_csv: val_set.csv
+  test_csv: test_set.csv
+
+Core columns:
+  image_path_col: image_path
+  label_col: Ordinal_Label
+
+Class configuration:
+  num_classes: 5
+  label_offset: 1
+  class_names:
+    1 -> very_bad
+    2 -> bad
+    3 -> normal
+    4 -> good
+    5 -> very_good
+
+Data loading:
+  Image size: 224 x 224
+  Normalization: ImageNet mean/std
+    mean = [0.485, 0.456, 0.406]
+    std  = [0.229, 0.224, 0.225]
+  Training augmentation:
+    RandomHorizontalFlip(p=0.5)
+    ColorJitter is disabled by default.
+  Missing image handling:
+    drop_missing_images: true
+  CSV encoding:
+    input_encoding empty means automatic fallback over common encodings.
+
+
+3. Stage2 Connection
+--------------------
+Stage3 reuses the Stage2 concept extractor.
+
+Stage2 checkpoint:
+  ./checkpoints/joint_best.pth
+
+Loaded modules:
+  backbone.*
+  metric_heads.*
+
+Frozen modules:
+  ViT backbone
+  11 metric regression heads
+
+Trainable Stage3 modules:
+  concept_bn
+  ordinal_head
+
+Verified connection:
+  Stage2 checkpoint loading test reported:
+    loaded_keys = 194
+    skipped_keys = 0
+
+
+4. Model Architecture
+---------------------
+Model name:
+  Stage3OrdinalCBM
+
+Backbone:
+  vit_base_patch16_224
+  pretrained: false
+  num_classes: 0 in timm backbone, meaning feature extractor only.
+
+Concept bottleneck:
+  The frozen backbone produces image features.
+  11 frozen metric heads convert image features into 11 concept values.
+  These concepts are concatenated into a vector:
+    concepts shape = [batch_size, 11]
+
+Concept normalization:
+  BatchNorm1d(11)
+
+Ordinal prediction head:
+  Linear(11, 128)
+  GELU
+  Dropout(p=0.1)
+  Linear(128, 4)
+
+Model output:
+  rank_logits shape = [batch_size, 4]
+  Each logit corresponds to one threshold task:
+    logit[0] -> score > 1
+    logit[1] -> score > 2
+    logit[2] -> score > 3
+    logit[3] -> score > 4
+
+Prediction rule:
+  threshold_probs = sigmoid(rank_logits)
+  pred_idx = count(threshold_probs > calibrated_thresholds)
+  pred_score = pred_idx + label_offset
+
+Default fallback thresholds:
+  If no calibrated thresholds are stored in the checkpoint:
+    [0.5, 0.5, 0.5, 0.5]
+
+Expected score:
+  expected_idx = sum(sigmoid(rank_logits))
+  expected_score = expected_idx + label_offset
+
+
+5. Loss Function
+----------------
+Configured loss:
+  coral_bce
+
+Implementation:
+  OrdinalBCELoss
+  Internally uses:
+    torch.nn.BCEWithLogitsLoss
+
+Mathematical form:
+  For each sample i and threshold k:
+    z_ik = model logit for threshold k
+    t_ik = ordinal level target in {0,1}
+    p_ik = sigmoid(z_ik)
+
+  Unweighted binary cross entropy:
+    BCE_ik = - t_ik * log(p_ik) - (1 - t_ik) * log(1 - p_ik)
+
+  With positive-class weight w_k:
+    BCE_ik = - w_k * t_ik * log(p_ik)
+             - (1 - t_ik) * log(1 - p_ik)
+
+  Final loss:
+    loss = mean over batch and thresholds of BCE_ik
+
+Positive class weighting:
+  pos_weight: auto
+  pos_weight_max: 8.0
+
+Auto pos_weight formula:
+  For each threshold k:
+    positives_k = number of samples with t_k = 1
+    negatives_k = number of samples with t_k = 0
+    pos_weight_k = negatives_k / max(positives_k, 1)
+
+Clipped auto pos_weight:
+  The automatically computed weight is clipped by pos_weight_max:
+    pos_weight_k = min(pos_weight_k, pos_weight_max)
+
+  This prevents the rare score > 4 threshold from dominating training.
+  In the current split, the raw final threshold weight was 31.0.
+  With pos_weight_max = 8.0, it is clipped to 8.0.
+
+Reason for pos_weight:
+  Ordinal_Label is imbalanced, especially class 5.
+  The last threshold task score > 4 has very few positive samples.
+  Auto pos_weight compensates this threshold imbalance.
+
+
+6. Optimizer
+------------
+Configured optimizer:
+  AdamW
+
+Optimized parameters:
+  concept_bn parameters
+  ordinal_head parameters
+
+Frozen, not optimized:
+  backbone parameters
+  metric_heads parameters
+
+Default hyperparameters:
+  lr: 1.0e-3
+  weight_decay: 1.0e-2
+
+Gradient controls:
+  grad_clip: 1.0
+  accumulation_steps: 1
+  use_amp: false
+
+
+7. Learning Rate Scheduler
+--------------------------
+Scheduler:
+  ReduceLROnPlateau
+
+Mode:
+  min
+
+Monitored value:
+  validation loss
+
+Default hyperparameters:
+  factor: 0.5
+  patience: 5
+  min_lr: 1.0e-5
+
+Update rule:
+  scheduler.step(val_loss)
+
+
+8. Early Stopping and Best Checkpoint
+-------------------------------------
+Early stopping:
+  early_stop_enabled: true
+  early_stop_patience: 15
+
+Primary model-selection metric:
+  validation QWK
+
+Tie-breaker:
+  validation loss
+
+Tolerance:
+  qwk_tolerance: 0.001
+
+Threshold calibration:
+  calibrate_thresholds: true
+  threshold_min: 0.3
+  threshold_max: 0.9
+  threshold_steps: 13
+
+Calibration procedure:
+  After each validation pass, the model searches for 4 non-decreasing
+  probability thresholds on the validation set.
+
+  Grid:
+    linspace(0.3, 0.9, 13)
+
+  Constraint:
+    threshold_1 <= threshold_2 <= threshold_3 <= threshold_4
+
+  Objective:
+    1. Maximize validation QWK.
+    2. If QWK ties, minimize validation MAE.
+    3. If MAE ties, maximize validation accuracy.
+
+  The selected thresholds are stored in:
+    checkpoint["metrics"]["thresholds"]
+
+  Test evaluation and prediction use the thresholds saved in the best
+  checkpoint. This replaces the previous fixed 0.5 threshold rule and reduces
+  over-prediction of score 5.
+
+Best checkpoint rule:
+  A checkpoint is considered better if:
+    current_qwk > best_qwk + qwk_tolerance
+  or:
+    abs(current_qwk - best_qwk) <= qwk_tolerance
+    and current_val_loss < best_val_loss
+
+Checkpoint files:
+  Best:
+    ./checkpoints_ordinal/stage3_ordinal_best.pth
+  Last:
+    ./checkpoints_ordinal/stage3_ordinal_last.pth
+
+Saved checkpoint contents:
+  epoch
+  model_state_dict
+  optimizer_state_dict
+  scheduler_state_dict
+  metrics
+  meta
+  scaler_state_dict if AMP is enabled
+
+
+9. Evaluation Metrics
+---------------------
+The validation and test loops compute metrics on internal label indices
+0,1,2,3,4. These correspond to original scores 1,2,3,4,5.
+
+Accuracy:
+  accuracy = number of correct predictions / total number of samples
+
+Macro-F1:
+  F1 is computed per class.
+  Macro-F1 is the unweighted average over all 5 classes:
+    macro_f1 = (1 / C) * sum_c F1_c
+  where C = 5.
+
+Mean Absolute Error (MAE):
+  mae = (1 / N) * sum_i |y_i - pred_i|
+
+Root Mean Squared Error (RMSE):
+  rmse = sqrt((1 / N) * sum_i (y_i - pred_i)^2)
+
+Quadratic Weighted Kappa (QWK):
+  QWK measures agreement between true and predicted ordinal labels while
+  penalizing larger ordinal mistakes more strongly.
+
+  Weight matrix:
+    w_ij = ((i - j)^2) / ((C - 1)^2)
+
+  Let O be the observed confusion matrix and E be the expected confusion matrix
+  under independent true/predicted label distributions.
+
+  QWK:
+    qwk = 1 - (sum_ij w_ij * O_ij) / (sum_ij w_ij * E_ij)
+
+Confusion matrix:
+  A 5 x 5 matrix over labels 0..4 is saved in metric JSON.
+
+
+10. Logging and Output Files
+----------------------------
+Log directory:
+  ./logs_ordinal
+
+Training metric CSV:
+  ./logs_ordinal/stage3_ordinal_metrics.csv
+
+Best validation JSON:
+  ./logs_ordinal/stage3_ordinal_best_val.json
+
+Test metric JSON:
+  ./logs_ordinal/stage3_ordinal_test_metrics.json
+
+Test prediction CSV:
+  ./logs_ordinal/stage3_ordinal_test_predictions.csv
+
+TensorBoard:
+  Enabled by default when tensorboard is installed.
+  Directory:
+    ./logs_ordinal/tensorboard
+
+Console logging:
+  Centralized in:
+    stage3_Ordinal Classification/logger_ordinal.py
+
+
+11. Default Training Command
+----------------------------
+python "stage3_Ordinal Classification/run_ordinal.py" --config "stage3_Ordinal Classification/stage3_ordinal_config.yaml"
+
+
+12. Default Prediction Commands
+-------------------------------
+Single image:
+  python "stage3_Ordinal Classification/predict_ordinal.py" --image path/to/image.jpg
+
+Image folder:
+  python "stage3_Ordinal Classification/predict_ordinal.py" --image_dir path/to/folder --out_csv ordinal_preds.csv
+
+
+13. Key Design Choice Summary
+-----------------------------
+The model is not a standard 5-way softmax classifier.
+It is an ordinal threshold model:
+  5 ordered scores -> 4 binary threshold logits.
+
+This is more appropriate because label 1..5 has a natural order.
+Mistaking score 5 as score 4 is less severe than mistaking score 5 as score 1.
+QWK, MAE, and RMSE are therefore more meaningful than accuracy alone.

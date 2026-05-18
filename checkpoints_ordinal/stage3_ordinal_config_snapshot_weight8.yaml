@@ -1,0 +1,87 @@
+data:
+  seed: 42
+  train_csv: train_set.csv
+  val_csv: val_set.csv
+  test_csv: test_set.csv
+  image_path_col: image_path
+  label_col: Ordinal_Label
+  label_offset: 1
+  num_classes: 5
+  images_dir: ""
+  drop_missing_images: true
+  input_encoding: ""
+  class_names:
+    - very_bad
+    - bad
+    - normal
+    - good
+    - very_good
+
+model:
+  backbone: vit_base_patch16_224
+  pretrained: false
+  stage2_checkpoint: ./checkpoints/joint_best.pth
+  num_metrics: 11
+  ordinal_hidden_dim: 128
+  ordinal_dropout: 0.1
+
+train:
+  epochs: 100
+  batch_size: 64
+  lr: 1.0e-3
+  weight_decay: 1.0e-2
+  grad_clip: 1.0
+  use_amp: false
+  accumulation_steps: 1
+  num_workers: 4
+  persistent_workers: true
+  use_color_jitter: false
+  optimizer: adamw
+  loss: coral_bce
+  pos_weight: auto
+  pos_weight_max: 8.0
+  lr_plateau_factor: 0.5
+  lr_plateau_patience: 5
+  lr_plateau_min: 1.0e-5
+  early_stop_enabled: true
+  early_stop_patience: 20
+  qwk_tolerance: 0.001
+  calibrate_thresholds: true
+  threshold_min: 0.3
+  threshold_max: 0.9
+  threshold_steps: 13
+  save_every_epochs: 0
+  resume_from_last: false
+
+log:
+  device: cuda
+  save_dir: ./checkpoints_ordinal
+  log_dir: ./logs_ordinal
+  use_tensorboard: true
+  save_config_snapshot: true
+
+验证
+  "loss": 0.29805076122283936,
+  "metrics": {
+    "accuracy": 0.62,
+    "macro_f1": 0.4932802893309223,
+    "mae": 0.38,
+    "rmse": 0.6164414002968976,
+    "qwk": 0.8151571164510166
+
+训练
+ "metrics": {
+    "loss": 0.30653129518032074,
+    "accuracy": 0.6,
+    "macro_f1": 0.47729268451566675,
+    "mae": 0.4,
+    "rmse": 0.6324555320336759,
+    "qwk": 0.7951868919610855,
+    "best_qwk": 0.7951868919610855,
+    "best_loss": 0.30653129518032074,
+    "bad_epochs": 0,
+    "thresholds": [
+      0.30000001192092896,
+      0.30000001192092896,
+      0.699999988079071,
+      0.8500000238418579
