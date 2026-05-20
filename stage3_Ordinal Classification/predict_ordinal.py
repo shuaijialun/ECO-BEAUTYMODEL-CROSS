@@ -10,6 +10,7 @@ from typing import Any, Dict, List
 import numpy as np
 import torch
 from PIL import Image
+from tqdm import tqdm
 
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -19,7 +20,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from config_ordinal import load_ordinal_stage3_cfg  # noqa: E402
 from dataset_ordinal import build_transform  # noqa: E402
-from logger_ordinal import log_prediction, log_prediction_rows, log_saved_predictions  # noqa: E402
+from logger_ordinal import log_prediction, log_saved_predictions  # noqa: E402
 from model_ordinal import Stage3OrdinalCBM  # noqa: E402
 from unit_ordinal import load_checkpoint, logits_to_expected_indices, logits_to_label_indices  # noqa: E402
 
@@ -33,6 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ckpt", type=str, default="")
     parser.add_argument("--device", type=str, default="")
     parser.add_argument("--out_csv", type=str, default="")
+    parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--recursive", action="store_true")
     parser.add_argument("--json", action="store_true")
     return parser.parse_args()
@@ -64,6 +66,10 @@ def collect_images(image_dir: str, recursive: bool) -> List[str]:
                 out.append(path)
     out.sort()
     return out
+
+
+def default_batch_csv(cfg) -> str:
+    return os.path.join(resolve_path(cfg.log_dir), "ordinal_batch_predictions.csv")
 
 
 def make_model(cfg, ckpt_path: str, device: torch.device) -> tuple[Stage3OrdinalCBM, torch.Tensor | None]:
@@ -104,11 +110,14 @@ def predict_one(
     expected_score = expected_idx + float(cfg.label_offset)
     out: Dict[str, Any] = {
         "image": os.path.abspath(image_path),
+        "image_name": os.path.basename(image_path),
         "pred_idx": pred_idx,
         "pred_score": pred_score,
         "expected_score": expected_score,
-        "thresholds": "" if thresholds is None else [float(x) for x in thresholds.detach().cpu().tolist()],
     }
+    if thresholds is not None:
+        for i, value in enumerate(thresholds.detach().cpu().tolist(), start=1):
+            out[f"threshold_{i}"] = float(value)
     for i, p in enumerate(probs):
         out[f"prob_score_gt_{i + int(cfg.label_offset)}"] = float(p)
     return out
@@ -118,11 +127,84 @@ def write_csv(rows: List[Dict[str, Any]], out_csv: str) -> None:
     if not rows:
         raise ValueError("No prediction rows to write")
     os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
-    fields = list(rows[0].keys())
+    preferred = [
+        "image",
+        "image_name",
+        "pred_idx",
+        "pred_score",
+        "expected_score",
+        "threshold_1",
+        "threshold_2",
+        "threshold_3",
+        "threshold_4",
+        "prob_score_gt_1",
+        "prob_score_gt_2",
+        "prob_score_gt_3",
+        "prob_score_gt_4",
+        "error",
+    ]
+    extra = sorted({key for row in rows for key in row.keys()} - set(preferred))
+    fields = [key for key in preferred if any(key in row for row in rows)] + extra
     with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
+
+
+@torch.no_grad()
+def predict_batch(
+    model: Stage3OrdinalCBM,
+    image_paths: List[str],
+    tfm,
+    device: torch.device,
+    cfg,
+    thresholds: torch.Tensor | None,
+    batch_size: int,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    threshold_values = [] if thresholds is None else [float(x) for x in thresholds.detach().cpu().tolist()]
+    bs = max(1, int(batch_size))
+
+    for start in tqdm(range(0, len(image_paths), bs), desc="[Ordinal batch predict]"):
+        chunk = image_paths[start : start + bs]
+        tensors: List[torch.Tensor] = []
+        ok_paths: List[str] = []
+        for path in chunk:
+            try:
+                image = Image.open(path).convert("RGB")
+                tensors.append(tfm(image))
+                ok_paths.append(path)
+            except Exception as exc:
+                rows.append(
+                    {
+                        "image": os.path.abspath(path),
+                        "image_name": os.path.basename(path),
+                        "error": str(exc),
+                    }
+                )
+        if not tensors:
+            continue
+
+        x = torch.stack(tensors, dim=0).to(device)
+        logits = model(x)
+        probs = torch.sigmoid(logits).detach().cpu().numpy()
+        pred_idx = logits_to_label_indices(logits, thresholds=thresholds).detach().cpu().numpy().astype(int)
+        expected_idx = logits_to_expected_indices(logits).detach().cpu().numpy().astype(float)
+
+        for row_i, path in enumerate(ok_paths):
+            out: Dict[str, Any] = {
+                "image": os.path.abspath(path),
+                "image_name": os.path.basename(path),
+                "pred_idx": int(pred_idx[row_i]),
+                "pred_score": int(pred_idx[row_i] + int(cfg.label_offset)),
+                "expected_score": float(expected_idx[row_i] + float(cfg.label_offset)),
+            }
+            for i, value in enumerate(threshold_values, start=1):
+                out[f"threshold_{i}"] = value
+            for i, p in enumerate(probs[row_i]):
+                out[f"prob_score_gt_{i + int(cfg.label_offset)}"] = float(p)
+            rows.append(out)
+    return rows
 
 
 def main() -> None:
@@ -145,12 +227,12 @@ def main() -> None:
     if not os.path.isdir(image_dir):
         raise FileNotFoundError(f"Image directory not found: {image_dir}")
     images = collect_images(image_dir, recursive=args.recursive)
-    rows = [predict_one(model, path, tfm, device, cfg, thresholds) for path in images]
-    if args.out_csv:
-        write_csv(rows, args.out_csv)
-        log_saved_predictions(args.out_csv, len(rows))
-    else:
-        log_prediction_rows(rows, as_json=True)
+    if not images:
+        raise FileNotFoundError(f"No image files found in: {image_dir}")
+    rows = predict_batch(model, images, tfm, device, cfg, thresholds, args.batch_size)
+    out_csv = args.out_csv.strip() or default_batch_csv(cfg)
+    write_csv(rows, out_csv)
+    log_saved_predictions(out_csv, len(rows))
 
 
 if __name__ == "__main__":

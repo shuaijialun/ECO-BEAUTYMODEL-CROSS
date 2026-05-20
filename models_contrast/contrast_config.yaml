@@ -1,12 +1,13 @@
 model:
   backbone: vit_base_patch16_224
   pretrained: false
+  # Ordered score count. The ordinal head outputs num_classes - 1 rank logits.
   num_classes: 5
   beauty_hidden_dim: 256
   beauty_dropout: 0.1
 
-# 类似 stage3：用配置控制训练哪些层
+# ViT contrast policy. Data, loss, optimizer, metrics, and threshold calibration
+# are reused from stage3_Ordinal Classification/stage3_ordinal_config.yaml.
 policy:
   train_backbone: false
   train_classifier: true
-

@@ -1,387 +1,237 @@
-"""
-对比模型（Backbone + 分类头）五折集成预测脚本。
-
-输入：
-- 单张图片：--image path/to.jpg
-- 文件夹：  --image_dir path/to/folder [--recursive]
-
-输出：
-- 控制台打印预测结果
-- 批量预测可写 CSV：--out_csv preds.csv
-
-默认约定：
-- 配置（用于 label_offset/class_names/transform）：stage3/stage3_config.yaml
-- 权重目录：./checkpoints_contrast
-  - 五折：contrast_fold{K}_best.pth  (K=1..5)
-
-用法示例：
-  python models_contrast/predict_contrast_ensemble.py --image path/to.jpg
-  python models_contrast/predict_contrast_ensemble.py --image_dir path/to/folder --out_csv contrast_preds.csv
-"""
-
 from __future__ import annotations
 
 import argparse
 import csv
-import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Any, Dict, List
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image
-
-# 允许从 models_contrast/ 子目录直接运行
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_REPO_ROOT = os.path.abspath(os.path.join(_THIS_DIR, os.pardir))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from models_contrast.model_stage3_contrast import Stage3BackboneContrastModel
-from stage3.config_stage3 import Stage3Cfg, load_stage3_cfg
-from stage3.data_stage3 import build_transform
+from tqdm import tqdm
 
 
-def _default_device(cfg_device: str) -> str:
-    return cfg_device if torch.cuda.is_available() else "cpu"
+THIS_DIR = Path(__file__).resolve().parent
+ROOT_DIR = THIS_DIR.parent
+ORDINAL_DIR = ROOT_DIR / "stage3_Ordinal Classification"
+for p in (ROOT_DIR, ORDINAL_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from config_ordinal import load_ordinal_stage3_cfg  # noqa: E402
+from dataset_ordinal import build_transform  # noqa: E402
+from models_contrast.config_contrast import load_contrast_cfg  # noqa: E402
+from models_contrast.model_stage3_contrast import Stage3BackboneContrastModel  # noqa: E402
+from unit_ordinal import load_checkpoint, logits_to_expected_indices, logits_to_label_indices  # noqa: E402
 
 
-def _is_image_file(path: str) -> bool:
-    ext = os.path.splitext(path)[1].lower()
-    return ext in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Contrast ViT ordinal prediction")
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--image", type=str, default="")
+    group.add_argument("--image_dir", type=str, default="")
+    parser.add_argument("--ordinal_config", type=str, default=str(ORDINAL_DIR / "stage3_ordinal_config.yaml"))
+    parser.add_argument("--contrast_config", type=str, default=str(THIS_DIR / "contrast_config.yaml"))
+    parser.add_argument("--ckpt", type=str, default="")
+    parser.add_argument("--device", type=str, default="")
+    parser.add_argument("--out_csv", type=str, default="")
+    parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    return parser.parse_args()
 
 
-def _collect_images(image_dir: str, recursive: bool) -> List[str]:
-    if not os.path.isdir(image_dir):
-        raise FileNotFoundError(f"未找到图片目录: {image_dir}")
+def resolve_path(path: str) -> str:
+    p = Path(path)
+    if p.is_absolute():
+        return str(p)
+    return str((ROOT_DIR / p).resolve())
+
+
+def is_image(path: str) -> bool:
+    return os.path.splitext(path)[1].lower() in {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
+
+
+def collect_images(image_dir: str, recursive: bool) -> List[str]:
     out: List[str] = []
     if recursive:
         for root, _, files in os.walk(image_dir):
-            for fn in files:
-                p = os.path.join(root, fn)
-                if _is_image_file(p):
-                    out.append(p)
+            for name in files:
+                path = os.path.join(root, name)
+                if is_image(path):
+                    out.append(path)
     else:
-        for fn in os.listdir(image_dir):
-            p = os.path.join(image_dir, fn)
-            if os.path.isfile(p) and _is_image_file(p):
-                out.append(p)
+        for name in os.listdir(image_dir):
+            path = os.path.join(image_dir, name)
+            if os.path.isfile(path) and is_image(path):
+                out.append(path)
     out.sort()
     return out
 
 
-def _format_class_names(cfg: Stage3Cfg) -> List[str]:
-    if cfg.class_names is not None and len(cfg.class_names) == int(cfg.num_classes):
-        return [str(x) for x in cfg.class_names]
-    return [f"class_{i}" for i in range(int(cfg.num_classes))]
-
-
-def _resolve_fold_ckpts(ckpt_dir: str, folds: int) -> List[str]:
-    return [os.path.join(ckpt_dir, f"contrast_fold{k}_best.pth") for k in range(1, int(folds) + 1)]
-
-
-def _expected_score_from_probs(probs: np.ndarray, label_offset: int) -> float:
-    c = int(probs.shape[0])
-    scores = (np.arange(c, dtype=np.float32) + float(label_offset)).astype(np.float32)
-    return float(np.sum(probs.astype(np.float32) * scores))
-
-
-def _load_model_from_ckpt(cfg: Stage3Cfg, ckpt_path: str, device: torch.device) -> Stage3BackboneContrastModel:
-    if not os.path.isfile(ckpt_path):
-        raise FileNotFoundError(f"未找到权重文件: {ckpt_path}")
-    m = Stage3BackboneContrastModel(
-        backbone_name=cfg.backbone,
+def make_model(cfg, contrast_cfg, ckpt_path: str, device: torch.device) -> tuple[Stage3BackboneContrastModel, torch.Tensor | None]:
+    model = Stage3BackboneContrastModel(
+        backbone_name=contrast_cfg.backbone,
         pretrained=False,
-        num_beauty_classes=int(cfg.num_classes),
-        beauty_hidden_dim=256,
-        beauty_dropout=0.1,
+        num_beauty_classes=cfg.num_classes,
+        beauty_hidden_dim=contrast_cfg.beauty_hidden_dim,
+        beauty_dropout=contrast_cfg.beauty_dropout,
     ).to(device)
-    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    state = ckpt.get("model_state_dict", ckpt)
-    m.load_state_dict(state, strict=True)
-    m.eval()
-    return m
+    ckpt = load_checkpoint(ckpt_path, model=model, device=device)
+    model.eval()
+    thresholds = None
+    if isinstance(ckpt, dict):
+        metrics = ckpt.get("metrics", {}) or {}
+        if metrics.get("thresholds") is not None:
+            thresholds = torch.tensor(np.asarray(metrics["thresholds"], dtype=np.float32), device=device)
+    return model, thresholds
 
 
-@torch.inference_mode()
-def predict_ensemble_probs_sequential(
+def row_from_logits(
     *,
-    cfg: Stage3Cfg,
-    ckpts: Sequence[str],
+    image_path: str,
+    logits: torch.Tensor,
+    cfg,
+    thresholds: torch.Tensor | None,
+) -> Dict[str, Any]:
+    probs = torch.sigmoid(logits)[0].detach().cpu().numpy()
+    pred_idx = int(logits_to_label_indices(logits, thresholds=thresholds)[0].item())
+    expected_idx = float(logits_to_expected_indices(logits)[0].item())
+    row: Dict[str, Any] = {
+        "image": os.path.abspath(image_path),
+        "image_name": os.path.basename(image_path),
+        "pred_idx": pred_idx,
+        "pred_score": int(pred_idx + int(cfg.label_offset)),
+        "expected_score": expected_idx + float(cfg.label_offset),
+    }
+    if thresholds is not None:
+        for i, value in enumerate(thresholds.detach().cpu().tolist(), start=1):
+            row[f"threshold_{i}"] = float(value)
+    for i, p in enumerate(probs):
+        row[f"prob_score_gt_{i + int(cfg.label_offset)}"] = float(p)
+    return row
+
+
+@torch.no_grad()
+def predict_one(model, image_path: str, tfm, device: torch.device, cfg, thresholds: torch.Tensor | None) -> Dict[str, Any]:
+    image = Image.open(image_path).convert("RGB")
+    x = tfm(image).unsqueeze(0).to(device)
+    return row_from_logits(image_path=image_path, logits=model(x), cfg=cfg, thresholds=thresholds)
+
+
+@torch.no_grad()
+def predict_batch(
+    model,
+    image_paths: List[str],
+    tfm,
     device: torch.device,
-    x: torch.Tensor,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    逐个加载模型进行推理，显存占用最低。
-    返回 (avg_probs, per_model_probs)
-    - avg_probs: [C]
-    - per_model_probs: [M, C]
-    """
-    per_probs: List[np.ndarray] = []
-    sum_probs: Optional[np.ndarray] = None
-    for ckpt_path in ckpts:
-        m = _load_model_from_ckpt(cfg, ckpt_path, device)
-        logits = m(x)
-        probs = F.softmax(logits, dim=1).detach().cpu().numpy()[0]  # [C]
-        per_probs.append(probs)
-        if sum_probs is None:
-            sum_probs = probs.astype(np.float64, copy=True)
-        else:
-            sum_probs += probs.astype(np.float64, copy=False)
-        # 释放显存
-        del m
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+    cfg,
+    thresholds: torch.Tensor | None,
+    batch_size: int,
+) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    threshold_values = [] if thresholds is None else [float(x) for x in thresholds.detach().cpu().tolist()]
+    bs = max(1, int(batch_size))
+    for start in tqdm(range(0, len(image_paths), bs), desc="[Contrast ordinal batch predict]"):
+        chunk = image_paths[start : start + bs]
+        tensors: List[torch.Tensor] = []
+        ok_paths: List[str] = []
+        for path in chunk:
+            try:
+                image = Image.open(path).convert("RGB")
+                tensors.append(tfm(image))
+                ok_paths.append(path)
+            except Exception as exc:
+                rows.append({"image": os.path.abspath(path), "image_name": os.path.basename(path), "error": str(exc)})
+        if not tensors:
+            continue
+        logits = model(torch.stack(tensors, dim=0).to(device))
+        probs = torch.sigmoid(logits).detach().cpu().numpy()
+        pred_idx = logits_to_label_indices(logits, thresholds=thresholds).detach().cpu().numpy().astype(int)
+        expected_idx = logits_to_expected_indices(logits).detach().cpu().numpy().astype(float)
+        for row_i, path in enumerate(ok_paths):
+            out: Dict[str, Any] = {
+                "image": os.path.abspath(path),
+                "image_name": os.path.basename(path),
+                "pred_idx": int(pred_idx[row_i]),
+                "pred_score": int(pred_idx[row_i] + int(cfg.label_offset)),
+                "expected_score": float(expected_idx[row_i] + float(cfg.label_offset)),
+            }
+            for i, value in enumerate(threshold_values, start=1):
+                out[f"threshold_{i}"] = value
+            for i, p in enumerate(probs[row_i]):
+                out[f"prob_score_gt_{i + int(cfg.label_offset)}"] = float(p)
+            rows.append(out)
+    return rows
 
-    if sum_probs is None:
-        raise RuntimeError("未产生任何预测概率（ckpts 为空或加载失败）")
-    avg_probs = (sum_probs / float(len(per_probs))).astype(np.float32)
-    per_arr = np.stack(per_probs, axis=0).astype(np.float32)  # [M,C]
-    return avg_probs, per_arr
 
-
-def _write_csv(rows: List[Dict[str, Any]], out_csv: str) -> None:
+def write_csv(rows: List[Dict[str, Any]], out_csv: str) -> None:
     if not rows:
-        raise ValueError("无可写入的预测结果行")
+        raise ValueError("No prediction rows to write")
     os.makedirs(os.path.dirname(out_csv) or ".", exist_ok=True)
-    # 固定字段顺序
-    base = [
+    preferred = [
         "image",
+        "image_name",
         "pred_idx",
         "pred_score",
-        "pred_name",
-        "pred_prob",
-        "pred_expected_score",
+        "expected_score",
+        "threshold_1",
+        "threshold_2",
+        "threshold_3",
+        "threshold_4",
+        "prob_score_gt_1",
+        "prob_score_gt_2",
+        "prob_score_gt_3",
+        "prob_score_gt_4",
+        "error",
     ]
-    extra = sorted({k for r in rows for k in r.keys() if k not in base})
-    fields = base + [k for k in extra if k not in base]
+    extra = sorted({key for row in rows for key in row.keys()} - set(preferred))
+    fields = [key for key in preferred if any(key in row for row in rows)] + extra
     with open(out_csv, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        for r in rows:
-            w.writerow(r)
+        writer = csv.DictWriter(f, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="对比模型五折集成预测（生态美五分类）")
-    g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--image", type=str, default="", help="输入单张图片路径")
-    g.add_argument("--image_dir", type=str, default="", help="输入图片文件夹（批量预测）")
-    ap.add_argument(
-        "--stage3_config",
-        type=str,
-        default=os.path.join("stage3", "stage3_config.yaml"),
-        help="复用 stage3 配置（用于 label_offset/class_names/transform）",
-    )
-    ap.add_argument("--ckpt_dir", type=str, default="./checkpoints_contrast", help="权重目录")
-    ap.add_argument("--folds", type=int, default=5, help="折数（默认 5）")
-    ap.add_argument(
-        "--fold",
-        type=int,
-        default=None,
-        help="仅使用指定 fold（1..K）。不指定则使用 --folds 的全集成",
-    )
-    ap.add_argument("--device", type=str, default="", help="cuda/cpu（默认自动）")
-    ap.add_argument("--batch_size", type=int, default=32, help="批量预测 batch size（默认 32）")
-    ap.add_argument("--recursive", action="store_true", help="批量预测时递归遍历子目录")
-    ap.add_argument("--out_csv", type=str, default="", help="批量预测输出 CSV（仅 image_dir 生效）")
-    ap.add_argument("--topk", type=int, default=5, help="打印 top-k（默认 5）")
-    ap.add_argument("--json", action="store_true", help="单图输出 JSON")
-    args = ap.parse_args()
-
-    cfg = load_stage3_cfg(args.stage3_config)
-    device_str = args.device.strip() or _default_device(cfg.device)
+    args = parse_args()
+    cfg = load_ordinal_stage3_cfg(args.ordinal_config)
+    contrast_cfg = load_contrast_cfg(args.contrast_config)
+    device_str = args.device.strip() or (cfg.device if torch.cuda.is_available() else "cpu")
     device = torch.device(device_str)
+    ckpt = args.ckpt.strip() or resolve_path("./checkpoints_contrast/contrast_ordinal_best.pth")
+    if not os.path.isfile(ckpt):
+        raise FileNotFoundError(f"Contrast ordinal checkpoint not found: {ckpt}")
+    model, thresholds = make_model(cfg, contrast_cfg, ckpt, device)
     tfm = build_transform(is_train=False, use_color_jitter=False)
-    class_names = _format_class_names(cfg)
-
-    ckpts_all = _resolve_fold_ckpts(str(args.ckpt_dir), int(args.folds))
-    if args.fold is not None:
-        k = int(args.fold)
-        if not (1 <= k <= int(args.folds)):
-            raise SystemExit(f"[错误] --fold 需在 1..{int(args.folds)}，当前: {k}")
-        ckpts = [ckpts_all[k - 1]]
-    else:
-        ckpts = ckpts_all
-    missing = [p for p in ckpts if not os.path.isfile(p)]
-    if missing:
-        msg = {
-            "error": "missing_checkpoints",
-            "missing": missing,
-            "hint": "请确认已训练并生成 checkpoints_contrast/contrast_foldK_best.pth",
-        }
-        if args.json:
-            print(json.dumps(msg, ensure_ascii=False, indent=2))
-        else:
-            print("[错误] 缺少权重文件：")
-            for p in missing:
-                print(f"  - {p}")
-        raise SystemExit(2)
-
-    topk = max(1, min(int(args.topk), int(cfg.num_classes)))
-    label_offset = int(cfg.label_offset)
-
-    def predict_one(image_path: str) -> Dict[str, Any]:
-        img = Image.open(image_path).convert("RGB")
-        x = tfm(img).unsqueeze(0).to(device)
-        avg_probs, per = predict_ensemble_probs_sequential(cfg=cfg, ckpts=ckpts, device=device, x=x)
-        pred_idx = int(np.argmax(avg_probs))
-        pred_score = int(pred_idx + label_offset)
-        pred_name = class_names[pred_idx] if pred_idx < len(class_names) else str(pred_idx)
-        per_pred_idx = np.argmax(per, axis=1).astype(int).tolist()
-        per_pred = [
-            {
-                "model_i": int(mi),
-                "ckpt": os.path.abspath(ckpts[mi]),
-                "idx": int(ii),
-                "score": int(ii + label_offset),
-                "name": class_names[int(ii)] if int(ii) < len(class_names) else str(int(ii)),
-                "prob": float(per[mi, int(ii)]),
-                "expected_score": _expected_score_from_probs(per[mi], label_offset),
-            }
-            for mi, ii in enumerate(per_pred_idx)
-        ]
-        top_idx = np.argsort(-avg_probs)[:topk].tolist()
-        top_items = [
-            {
-                "idx": int(i),
-                "score": int(i + label_offset),
-                "name": class_names[i] if i < len(class_names) else str(i),
-                "prob": float(avg_probs[i]),
-            }
-            for i in top_idx
-        ]
-        return {
-            "image": os.path.abspath(image_path),
-            "device": device_str,
-            "ensemble": f"{len(ckpts)}-fold",
-            "checkpoint_paths": [os.path.abspath(p) for p in ckpts],
-            "pred": {
-                "idx": pred_idx,
-                "score": pred_score,
-                "name": pred_name,
-                "prob": float(avg_probs[pred_idx]),
-                "expected_score": _expected_score_from_probs(avg_probs, label_offset),
-            },
-            "per_model_pred": per_pred,
-            "topk": top_items,
-            "avg_probs": [float(x) for x in avg_probs.tolist()],
-            "class_names": class_names,
-        }
 
     if args.image:
-        out = predict_one(args.image)
+        row = predict_one(model, args.image, tfm, device, cfg, thresholds)
         if args.json:
-            print(json.dumps(out, ensure_ascii=False, indent=2))
-            return
-        pred = out["pred"]
-        print("=" * 60)
-        print("[Contrast Predict] 五折集成预测")
-        print("=" * 60)
-        print(f"image: {out['image']}")
-        print(f"device: {device_str}")
-        print("checkpoints:")
-        for pth in out["checkpoint_paths"]:
-            print(f"  - {pth}")
-        print("-" * 60)
-        print(
-            f"预测 idx={pred['idx']} | score={pred['score']} | name={pred['name']} | "
-            f"prob={pred['prob']:.4f} | expected_score={pred['expected_score']:.3f}"
-        )
-        print("-" * 60)
-        print(f"Top-{topk}:")
-        for it in out["topk"]:
-            print(f"  idx={it['idx']} score={it['score']} name={it['name']:<4} prob={it['prob']:.4f}")
-        print("-" * 60)
-        print("每折：")
-        for it in out["per_model_pred"]:
-            print(
-                f"  fold{it['model_i']+1}: score={it['score']} name={it['name']:<4} "
-                f"prob={it['prob']:.4f} expected_score={it['expected_score']:.3f}"
-            )
-        print("=" * 60)
+            import json
+
+            print(json.dumps(row, ensure_ascii=False, indent=2))
+        else:
+            print(f"image: {row['image']}")
+            print(f"pred_score: {row['pred_score']}")
+            print(f"expected_score: {float(row['expected_score']):.4f}")
+            for key, val in row.items():
+                if key.startswith("prob_score_gt_"):
+                    print(f"{key}: {float(val):.4f}")
         return
 
-    # 批量预测（逐个 fold 推理，避免同时常驻 5 个模型）
-    paths = _collect_images(args.image_dir, recursive=bool(args.recursive))
-    if not paths:
-        raise SystemExit(f"[错误] 目录内未找到图片: {args.image_dir}")
-
-    bs = max(1, int(args.batch_size))
-    rows: List[Dict[str, Any]] = []
-    print("=" * 60)
-    print("[Contrast Predict] 文件夹批量预测（五折集成）")
-    print("=" * 60)
-    print(f"dir: {os.path.abspath(args.image_dir)} | n={len(paths)} | batch_size={bs} | device={device_str}")
-    print(f"out_csv: {args.out_csv or '(未指定)'}")
-    print("=" * 60)
-
-    for start in range(0, len(paths), bs):
-        chunk = paths[start : start + bs]
-        imgs: List[torch.Tensor] = []
-        ok_paths: List[str] = []
-        for p in chunk:
-            try:
-                img = Image.open(p).convert("RGB")
-                imgs.append(tfm(img))
-                ok_paths.append(p)
-            except Exception:
-                continue
-        if not imgs:
-            continue
-        x = torch.stack(imgs, dim=0).to(device)  # [B,3,224,224]
-
-        # per-model probs: [M,B,C]（逐 fold 累加到 CPU）
-        m_cnt = len(ckpts)
-        c = int(cfg.num_classes)
-        per_np = np.zeros((m_cnt, x.shape[0], c), dtype=np.float32)
-        sum_np = np.zeros((x.shape[0], c), dtype=np.float64)
-        for mi, ckpt_path in enumerate(ckpts):
-            m = _load_model_from_ckpt(cfg, ckpt_path, device)
-            logits = m(x)
-            probs = F.softmax(logits, dim=1).detach().cpu().numpy()  # [B,C]
-            per_np[mi] = probs
-            sum_np += probs.astype(np.float64, copy=False)
-            del m
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-        avg_np = (sum_np / float(m_cnt)).astype(np.float32)  # [B,C]
-
-        for bi, (p, probs) in enumerate(zip(ok_paths, avg_np)):
-            pred_idx = int(np.argmax(probs))
-            pred_score = int(pred_idx + label_offset)
-            pred_name = class_names[pred_idx] if pred_idx < len(class_names) else str(pred_idx)
-            row: Dict[str, Any] = {
-                "image": os.path.abspath(p),
-                "pred_idx": pred_idx,
-                "pred_score": pred_score,
-                "pred_name": pred_name,
-                "pred_prob": float(probs[pred_idx]),
-                "pred_expected_score": _expected_score_from_probs(probs, label_offset),
-            }
-            # 每折结果
-            for mi in range(per_np.shape[0]):
-                p_m = per_np[mi, bi]
-                m_idx = int(np.argmax(p_m))
-                row[f"model{mi+1}_pred_score"] = int(m_idx + label_offset)
-                row[f"model{mi+1}_pred_name"] = class_names[m_idx] if m_idx < len(class_names) else str(m_idx)
-                row[f"model{mi+1}_pred_prob"] = float(p_m[m_idx])
-                row[f"model{mi+1}_expected_score"] = _expected_score_from_probs(p_m, label_offset)
-            rows.append(row)
-
-        done = min(start + bs, len(paths))
-        if done % max(bs * 5, 50) == 0 or done == len(paths):
-            print(f"  progress: {done}/{len(paths)}")
-
-    if args.out_csv:
-        _write_csv(rows, args.out_csv)
-        print(f"[完成] 已写入 CSV: {os.path.abspath(args.out_csv)} | rows={len(rows)}")
-    else:
-        print(f"[完成] 预测结束 | rows={len(rows)}（未写文件，因未指定 --out_csv）")
+    if not os.path.isdir(args.image_dir):
+        raise FileNotFoundError(f"Image directory not found: {args.image_dir}")
+    images = collect_images(args.image_dir, recursive=args.recursive)
+    if not images:
+        raise FileNotFoundError(f"No image files found in: {args.image_dir}")
+    rows = predict_batch(model, images, tfm, device, cfg, thresholds, args.batch_size)
+    out_csv = args.out_csv.strip() or resolve_path("./logs_contrast/contrast_ordinal_batch_predictions.csv")
+    write_csv(rows, out_csv)
+    print(f"Saved predictions: {os.path.abspath(out_csv)} | rows={len(rows)}")
 
 
 if __name__ == "__main__":
     main()
-

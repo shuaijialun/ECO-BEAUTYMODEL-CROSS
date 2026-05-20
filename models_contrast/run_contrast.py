@@ -1,32 +1,19 @@
-"""
-对照实验训练脚本：Backbone + 分类头（不使用 Stage3 概念瓶颈）。
-
-复用：
-- 数据层与增强：stage3/data_stage3.py
-- 训练/验证循环：stage3/trainer_stage3.py（train_epoch / validate）
-- 配置中的数据与训练超参：stage3/stage3_config.yaml
-
-新增：
-- 模型结构与层策略：models_contrast/model_stage3_contrast.py + models_contrast/config_contrast.py
-
-用法：
-  python models_contrast/run_contrast.py --stage3_config stage3/stage3_config.yaml --contrast_config models_contrast/contrast_config.yaml
-"""
-
 from __future__ import annotations
 
 import argparse
-import datetime
+import datetime as dt
 import os
 import shutil
 import sys
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Dict, Optional
 
 import numpy as np
+import pandas as pd
 import torch
-import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
+from tqdm import tqdm
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -36,431 +23,524 @@ except ImportError:
     SummaryWriter = None  # type: ignore[assignment]
     HAS_TENSORBOARD = False
 
-# 允许从子目录直接运行
-_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
-_REPO_ROOT = os.path.abspath(os.path.join(_THIS_DIR, os.pardir))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
 
-from models_contrast.config_contrast import load_contrast_cfg
-from models_contrast.model_stage3_contrast import Stage3BackboneContrastModel
-from stage3.config_stage3 import load_stage3_cfg
-from stage3.data_stage3 import (
-    build_stage3_image_loaders,
-    build_stage3_image_loaders_from_indices,
-    collect_paths_labels_from_dataframe,
-    load_master_dataframe_for_kfold,
-    prepare_stage3_train_val_paths,
+THIS_DIR = Path(__file__).resolve().parent
+ROOT_DIR = THIS_DIR.parent
+ORDINAL_DIR = ROOT_DIR / "stage3_Ordinal Classification"
+for p in (ROOT_DIR, ORDINAL_DIR):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+from config_ordinal import OrdinalStage3Cfg, load_ordinal_stage3_cfg  # noqa: E402
+from dataset_ordinal import build_loaders  # noqa: E402
+from models_contrast.config_contrast import load_contrast_cfg  # noqa: E402
+from models_contrast.model_stage3_contrast import Stage3BackboneContrastModel  # noqa: E402
+from stage1.utils import set_seed  # noqa: E402
+from unit_ordinal import (  # noqa: E402
+    OrdinalBCELoss,
+    calibrate_thresholds_from_probs,
+    compute_auto_pos_weight,
+    is_better,
+    load_checkpoint,
+    logits_to_expected_indices,
+    make_confusion_matrix,
+    ordinal_metrics,
+    probs_to_label_indices,
+    save_checkpoint,
+    write_json,
 )
-from stage3.trainer_stage3 import train_epoch, validate
 
 
-def save_ckpt(
-    path: str,
-    *,
-    model: nn.Module,
-    optimizer: torch.optim.Optimizer,
-    scheduler: Any,
-    epoch: int,
-    val_loss: float,
-    val_acc: float,
-    val_qwk: float,
-    meta: Dict[str, Any],
-) -> None:
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    torch.save(
-        {
-            "epoch": int(epoch),
-            "model_state_dict": model.state_dict(),
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict() if hasattr(scheduler, "state_dict") else None,
-            "val_loss": float(val_loss),
-            "val_acc": float(val_acc),
-            "val_qwk": float(val_qwk),
-            "meta": dict(meta),
-        },
-        path,
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Contrast ViT ordinal training")
+    parser.add_argument(
+        "--ordinal_config",
+        type=str,
+        default=str(ORDINAL_DIR / "stage3_ordinal_config.yaml"),
+        help="Ordinal config reused for data, loss, optimizer, metrics, and training hyperparameters.",
     )
+    parser.add_argument(
+        "--contrast_config",
+        type=str,
+        default=str(THIS_DIR / "contrast_config.yaml"),
+        help="Contrast model config for the ViT backbone and train/freeze policy.",
+    )
+    parser.add_argument("--resume-last", action="store_true", help="Resume from contrast ordinal last checkpoint")
+    return parser.parse_args()
 
 
-def _dual_metric_is_better(
-    qwk: float,
-    va_loss: float,
-    best_qwk: float,
-    best_loss: float,
-    qwk_tol: float,
-) -> tuple[bool, str]:
-    """
-    对齐 stage3/run_stage3.py：用于是否保存 best。
-    1) QWK > best_qwk + tol
-    2) |QWK-best_qwk|<=tol 且 val_loss < best_loss
-    """
-    tol = float(qwk_tol)
-    if best_loss == float("inf") and best_qwk == float("-inf"):
-        return True, "init"
-    if qwk > best_qwk + tol:
-        return True, "qwk_up"
-    if abs(qwk - best_qwk) <= tol and va_loss < best_loss:
-        return True, "qwk_flat_loss_down"
-    return False, ""
+def resolve_path(path: str) -> str:
+    p = Path(path)
+    if p.is_absolute():
+        return str(p)
+    return str((ROOT_DIR / p).resolve())
+
+
+def set_contrast_train_mode(model: Stage3BackboneContrastModel) -> None:
+    model.train()
+    if not any(p.requires_grad for p in model.backbone.parameters()):
+        model.backbone.eval()
+    model.ordinal_head.train()
+
+
+def make_optimizer(cfg: OrdinalStage3Cfg, model: Stage3BackboneContrastModel) -> torch.optim.Optimizer:
+    if cfg.optimizer != "adamw":
+        raise ValueError(f"Unsupported optimizer: {cfg.optimizer}. Use adamw.")
+    params = model.trainable_parameters()
+    if not params:
+        raise RuntimeError("No trainable parameters. Check models_contrast/contrast_config.yaml policy.")
+    return optim.AdamW(params, lr=cfg.lr, weight_decay=cfg.weight_decay)
+
+
+def make_loss(cfg: OrdinalStage3Cfg, train_labels: np.ndarray, device: torch.device) -> OrdinalBCELoss:
+    if cfg.loss != "coral_bce":
+        raise ValueError(f"Unsupported loss: {cfg.loss}. Use coral_bce.")
+    pos_weight: Optional[torch.Tensor]
+    if cfg.pos_weight == "none":
+        pos_weight = None
+    elif cfg.pos_weight == "auto":
+        pos_weight = compute_auto_pos_weight(train_labels, cfg.num_classes).to(device)
+    else:
+        pos_weight = torch.tensor(list(cfg.pos_weight), dtype=torch.float32, device=device)
+    if pos_weight is not None and cfg.pos_weight_max is not None:
+        pos_weight = torch.clamp(pos_weight, max=float(cfg.pos_weight_max))
+    if pos_weight is not None:
+        vals = [round(float(x), 4) for x in pos_weight.detach().cpu()]
+        print(f"[ContrastOrdinal] auto pos_weight: {vals}")
+    return OrdinalBCELoss(num_classes=cfg.num_classes, pos_weight=pos_weight)
+
+
+def train_one_epoch(
+    *,
+    model: Stage3BackboneContrastModel,
+    loader,
+    criterion: OrdinalBCELoss,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    epoch: int,
+    grad_clip: float,
+    accumulation_steps: int,
+    use_amp: bool,
+    scaler: Optional[Any],
+) -> float:
+    set_contrast_train_mode(model)
+    optimizer.zero_grad(set_to_none=True)
+    total_loss = 0.0
+    n_batches = 0
+    params = model.trainable_parameters()
+    pbar = tqdm(loader, desc=f"Epoch {epoch + 1} [contrast train]")
+
+    for batch_idx, (images, labels) in enumerate(pbar):
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        if use_amp and scaler is not None:
+            with torch.amp.autocast(device_type="cuda", enabled=device.type == "cuda"):
+                logits = model(images)
+                loss = criterion(logits, labels) / accumulation_steps
+            if torch.isnan(loss):
+                continue
+            scaler.scale(loss).backward()
+            if (batch_idx + 1) % accumulation_steps == 0:
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+                optimizer.zero_grad(set_to_none=True)
+        else:
+            logits = model(images)
+            loss = criterion(logits, labels) / accumulation_steps
+            if torch.isnan(loss):
+                continue
+            loss.backward()
+            if (batch_idx + 1) % accumulation_steps == 0:
+                torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+                optimizer.step()
+                optimizer.zero_grad(set_to_none=True)
+
+        total_loss += float(loss.item()) * accumulation_steps
+        n_batches += 1
+        pbar.set_postfix({"loss": f"{float(loss.item()) * accumulation_steps:.4f}"})
+
+    if n_batches and len(loader) % accumulation_steps != 0:
+        if use_amp and scaler is not None:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            torch.nn.utils.clip_grad_norm_(params, max_norm=grad_clip)
+            optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+    return total_loss / n_batches if n_batches else float("inf")
+
+
+@torch.no_grad()
+def evaluate(
+    *,
+    model: Stage3BackboneContrastModel,
+    loader,
+    criterion: OrdinalBCELoss,
+    device: torch.device,
+    num_classes: int,
+    label_offset: int,
+    desc: str,
+    collect_rows: bool = False,
+    thresholds: Optional[np.ndarray] = None,
+    calibrate_thresholds: bool = False,
+    threshold_min: float = 0.3,
+    threshold_max: float = 0.9,
+    threshold_steps: int = 13,
+) -> tuple[float, Dict[str, float], Dict[str, Any], Optional[pd.DataFrame]]:
+    model.eval()
+    total_loss = 0.0
+    n_batches = 0
+    y_true_chunks: list[np.ndarray] = []
+    expected_chunks: list[np.ndarray] = []
+    prob_chunks: list[np.ndarray] = []
+
+    for images, labels in tqdm(loader, desc=desc):
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        logits = model(images)
+        loss = criterion(logits, labels)
+        expected = logits_to_expected_indices(logits)
+        probs = torch.sigmoid(logits)
+        total_loss += float(loss.item())
+        n_batches += 1
+        y_true_chunks.append(labels.detach().cpu().numpy())
+        expected_chunks.append(expected.detach().cpu().numpy())
+        prob_chunks.append(probs.detach().cpu().numpy())
+
+    avg_loss = total_loss / n_batches if n_batches else float("inf")
+    if not y_true_chunks:
+        metrics = {"accuracy": 0.0, "macro_f1": 0.0, "mae": 0.0, "rmse": 0.0, "qwk": 0.0}
+        return avg_loss, metrics, {"confusion_matrix": []}, None
+
+    y_true = np.concatenate(y_true_chunks).astype(np.int64, copy=False)
+    expected_idx = np.concatenate(expected_chunks).astype(np.float32, copy=False)
+    probs_np = np.concatenate(prob_chunks).astype(np.float32, copy=False)
+    if calibrate_thresholds:
+        used_thresholds, metrics = calibrate_thresholds_from_probs(
+            y_true,
+            probs_np,
+            num_classes=num_classes,
+            threshold_min=threshold_min,
+            threshold_max=threshold_max,
+            threshold_steps=threshold_steps,
+        )
+        y_pred = probs_to_label_indices(probs_np, used_thresholds)
+    else:
+        used_thresholds = (
+            np.asarray(thresholds, dtype=np.float32)
+            if thresholds is not None
+            else np.full(int(num_classes) - 1, 0.5, dtype=np.float32)
+        )
+        y_pred = probs_to_label_indices(probs_np, used_thresholds)
+        metrics = ordinal_metrics(y_true, y_pred, num_classes=num_classes)
+
+    extra = {
+        "confusion_matrix": make_confusion_matrix(y_true, y_pred, num_classes=num_classes),
+        "thresholds": [float(x) for x in used_thresholds.tolist()],
+        "threshold_calibrated": bool(calibrate_thresholds),
+    }
+
+    pred_df: Optional[pd.DataFrame] = None
+    if collect_rows:
+        pred_df = pd.DataFrame(
+            {
+                "true_idx": y_true,
+                "true_score": y_true + int(label_offset),
+                "pred_idx": y_pred,
+                "pred_score": y_pred + int(label_offset),
+                "expected_score": expected_idx + float(label_offset),
+            }
+        )
+        for i in range(int(num_classes) - 1):
+            pred_df[f"prob_score_gt_{i + int(label_offset)}"] = probs_np[:, i]
+    return avg_loss, metrics, extra, pred_df
+
+
+def checkpoint_meta(cfg: OrdinalStage3Cfg, ordinal_config: str, contrast_config: str) -> Dict[str, Any]:
+    return {
+        "ordinal_config": os.path.abspath(ordinal_config),
+        "contrast_config": os.path.abspath(contrast_config),
+        "num_classes": cfg.num_classes,
+        "label_offset": cfg.label_offset,
+        "model_type": "contrast_vit_ordinal",
+        "uses_stage2_concepts": False,
+        "calibrate_thresholds": cfg.calibrate_thresholds,
+        "threshold_min": cfg.threshold_min,
+        "threshold_max": cfg.threshold_max,
+        "threshold_steps": cfg.threshold_steps,
+        "pos_weight_max": cfg.pos_weight_max,
+    }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="对照模型训练：Backbone + 分类头（复用 stage3 数据层）")
-    ap.add_argument("--stage3_config", type=str, default=os.path.join("stage3", "stage3_config.yaml"))
-    ap.add_argument(
-        "--contrast_config",
-        type=str,
-        default=os.path.join("models_contrast", "contrast_config.yaml"),
-    )
-    ap.add_argument(
-        "--save_dir",
-        type=str,
-        default="./checkpoints_contrast",
-        help="对照模型权重输出目录（默认 ./checkpoints_contrast）",
-    )
-    ap.add_argument(
-        "--log_dir",
-        type=str,
-        default="./logs_contrast",
-        help="对照模型日志输出目录（默认 ./logs_contrast）",
-    )
-    ap.add_argument(
-        "--resume_last",
-        action="store_true",
-        help="若存在 last.pth 则从断点续训（仅对照模型目录）",
-    )
-    args = ap.parse_args()
-
-    s3 = load_stage3_cfg(args.stage3_config)
+    args = parse_args()
+    cfg = load_ordinal_stage3_cfg(args.ordinal_config)
     cc = load_contrast_cfg(args.contrast_config)
+    set_seed(cfg.seed)
 
-    device = torch.device(s3.device if torch.cuda.is_available() else "cpu")
-    os.makedirs(args.save_dir, exist_ok=True)
-    os.makedirs(args.log_dir, exist_ok=True)
-    tb_root = os.path.join(args.log_dir, "tensorboard")
-    if not HAS_TENSORBOARD:
-        print("⚠️ logs_contrast/tensorboard 未启用：未安装 tensorboard。可执行: pip install tensorboard")
-    else:
-        print(f"[Contrast] TensorBoard 根目录: {tb_root} （查看: tensorboard --logdir {tb_root}）")
-
-    # 记录配置快照，便于复现
-    try:
-        shutil.copy2(args.stage3_config, os.path.join(args.save_dir, "stage3_config_snapshot.yaml"))
-    except OSError:
-        pass
-    try:
-        shutil.copy2(args.contrast_config, os.path.join(args.save_dir, "contrast_config_snapshot.yaml"))
-    except OSError:
-        pass
-
-    txt_path = os.path.join(args.log_dir, "experiment_contrast.txt")
-
-    def train_one_fold(*, fold_tag: str, train_loader, val_loader, fold_id: int) -> tuple[float, float, float]:
-        tb_writer = None
-        if HAS_TENSORBOARD:
-            tb_fold_dir = os.path.join(tb_root, f"fold{fold_id}")
-            os.makedirs(tb_fold_dir, exist_ok=True)
-            tb_writer = SummaryWriter(log_dir=tb_fold_dir)
-            print(f"  [{fold_tag}] TensorBoard -> {tb_fold_dir}")
-
-        model = Stage3BackboneContrastModel(
-            backbone_name=cc.backbone,
-            pretrained=cc.pretrained,
-            num_beauty_classes=cc.num_classes,
-            beauty_hidden_dim=cc.beauty_hidden_dim,
-            beauty_dropout=cc.beauty_dropout,
-        ).to(device)
-        model.apply_train_policy(train_backbone=cc.train_backbone, train_classifier=cc.train_classifier)
-
-        criterion = nn.CrossEntropyLoss(label_smoothing=float(getattr(s3, "ce_label_smoothing", 0.0)))
-        optimizer = optim.AdamW(model.parameters(), lr=float(s3.lr), weight_decay=float(s3.weight_decay))
-        scheduler = ReduceLROnPlateau(
-            optimizer,
-            mode="min",
-            factor=float(s3.lr_plateau_factor),
-            patience=int(s3.lr_plateau_patience),
-            min_lr=float(s3.lr_plateau_min),
+    if int(cc.num_classes) != int(cfg.num_classes):
+        print(
+            f"[ContrastOrdinal] contrast_config num_classes={cc.num_classes} differs from "
+            f"ordinal_config num_classes={cfg.num_classes}; using ordinal_config."
         )
 
-        best_qwk = float("-inf")
-        best_loss = float("inf")
-        # 早停棘轮：与 dual-best 解耦（对齐 stage3）
-        absolute_lowest_loss = float("inf")
-        absolute_best_qwk = float("-inf")
-        early_stop_counter = 0
-        es_patience = int(s3.early_stop_patience) if bool(s3.early_stop_enabled) else 0
-        start_epoch = 0
+    train_csv = resolve_path(cfg.train_csv)
+    val_csv = resolve_path(cfg.val_csv)
+    test_csv = resolve_path(cfg.test_csv)
+    save_dir = resolve_path("./checkpoints_contrast")
+    log_dir = resolve_path("./logs_contrast")
+    os.makedirs(save_dir, exist_ok=True)
+    os.makedirs(log_dir, exist_ok=True)
 
-        best_path = os.path.join(args.save_dir, f"contrast_fold{fold_id}_best.pth")
-        last_path = os.path.join(args.save_dir, f"contrast_fold{fold_id}_last.pth")
+    if cfg.save_config_snapshot:
+        for src, dst_name in (
+            (args.ordinal_config, "stage3_ordinal_config_snapshot.yaml"),
+            (args.contrast_config, "contrast_config_snapshot.yaml"),
+        ):
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(save_dir, dst_name))
 
-        if args.resume_last and os.path.isfile(last_path):
-            ckpt = torch.load(last_path, map_location=device, weights_only=False)
-            model.load_state_dict(ckpt["model_state_dict"], strict=True)
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-            sd = ckpt.get("scheduler_state_dict")
-            if isinstance(sd, dict):
-                scheduler.load_state_dict(sd)
-            start_epoch = int(ckpt.get("epoch", -1)) + 1
-            meta_prev = ckpt.get("meta", {}) if isinstance(ckpt.get("meta", {}), dict) else {}
-            best_qwk = float(meta_prev.get("best_qwk", best_qwk))
-            best_loss = float(meta_prev.get("best_loss", best_loss))
-            absolute_lowest_loss = float(meta_prev.get("es_absolute_lowest_loss", best_loss))
-            absolute_best_qwk = float(meta_prev.get("es_absolute_best_qwk", best_qwk))
-            early_stop_counter = int(meta_prev.get("early_stop_num_bad_epochs", 0))
-            print(f"[Contrast] [{fold_tag}] 断点续训 -> start_epoch={start_epoch+1}/{s3.epochs}")
+    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+    print(f"[ContrastOrdinal] device={device}")
+    print(f"[ContrastOrdinal] train={train_csv}")
+    print(f"[ContrastOrdinal] val={val_csv}")
+    print(f"[ContrastOrdinal] test={test_csv}")
+    print(f"[ContrastOrdinal] backbone={cc.backbone} pretrained={cc.pretrained}")
+    print(f"[ContrastOrdinal] train_backbone={cc.train_backbone} train_head={cc.train_classifier}")
 
-        with open(txt_path, "a", encoding="utf-8") as f:
-            ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            f.write(
-                f"\n[{ts}] Contrast {fold_tag} start | stage3_config={args.stage3_config} | contrast_config={args.contrast_config} | device={device}\n"
+    train_loader, val_loader, test_loader, train_ds = build_loaders(
+        train_csv,
+        val_csv,
+        test_csv,
+        image_path_col=cfg.image_path_col,
+        label_col=cfg.label_col,
+        label_offset=cfg.label_offset,
+        num_classes=cfg.num_classes,
+        images_dir=cfg.images_dir,
+        batch_size=cfg.batch_size,
+        num_workers=cfg.num_workers,
+        use_color_jitter=cfg.use_color_jitter,
+        drop_missing_images=cfg.drop_missing_images,
+        persistent_workers=cfg.persistent_workers,
+        encoding=cfg.input_encoding.strip() or None,
+    )
+
+    model = Stage3BackboneContrastModel(
+        backbone_name=cc.backbone,
+        pretrained=cc.pretrained,
+        num_beauty_classes=cfg.num_classes,
+        beauty_hidden_dim=cc.beauty_hidden_dim,
+        beauty_dropout=cc.beauty_dropout,
+    ).to(device)
+    model.apply_train_policy(train_backbone=cc.train_backbone, train_classifier=cc.train_classifier)
+
+    criterion = make_loss(cfg, train_ds.labels, device)
+    optimizer = make_optimizer(cfg, model)
+    scheduler = ReduceLROnPlateau(
+        optimizer,
+        mode="min",
+        factor=cfg.lr_plateau_factor,
+        patience=cfg.lr_plateau_patience,
+        min_lr=cfg.lr_plateau_min,
+    )
+    use_amp = bool(cfg.use_amp and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda") if use_amp else None
+
+    best_path = os.path.join(save_dir, "contrast_ordinal_best.pth")
+    last_path = os.path.join(save_dir, "contrast_ordinal_last.pth")
+    metrics_log_path = os.path.join(log_dir, "contrast_ordinal_metrics.csv")
+    writer = None
+    if cfg.use_tensorboard and HAS_TENSORBOARD:
+        writer = SummaryWriter(log_dir=os.path.join(log_dir, "tensorboard_ordinal"))
+
+    start_epoch = 0
+    best_qwk = float("-inf")
+    best_loss = float("inf")
+    bad_epochs = 0
+    if (args.resume_last or cfg.resume_from_last) and os.path.isfile(last_path):
+        ckpt = load_checkpoint(
+            last_path,
+            model=model,
+            device=device,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            scaler=scaler,
+        )
+        start_epoch = int(ckpt.get("epoch", -1)) + 1
+        old_metrics = ckpt.get("metrics", {}) or {}
+        best_qwk = float(old_metrics.get("best_qwk", old_metrics.get("qwk", best_qwk)))
+        best_loss = float(old_metrics.get("best_loss", old_metrics.get("loss", best_loss)))
+        bad_epochs = int(old_metrics.get("bad_epochs", 0))
+        print(f"[ContrastOrdinal] resumed from {last_path}, next epoch={start_epoch + 1}")
+
+    rows: list[Dict[str, Any]] = []
+    meta = checkpoint_meta(cfg, args.ordinal_config, args.contrast_config)
+    try:
+        for epoch in range(start_epoch, cfg.epochs):
+            train_loss = train_one_epoch(
+                model=model,
+                loader=train_loader,
+                criterion=criterion,
+                optimizer=optimizer,
+                device=device,
+                epoch=epoch,
+                grad_clip=cfg.grad_clip,
+                accumulation_steps=cfg.accumulation_steps,
+                use_amp=use_amp,
+                scaler=scaler,
+            )
+            val_loss, val_metrics, val_extra, _ = evaluate(
+                model=model,
+                loader=val_loader,
+                criterion=criterion,
+                device=device,
+                num_classes=cfg.num_classes,
+                label_offset=cfg.label_offset,
+                desc="[contrast val]",
+                calibrate_thresholds=cfg.calibrate_thresholds,
+                threshold_min=cfg.threshold_min,
+                threshold_max=cfg.threshold_max,
+                threshold_steps=cfg.threshold_steps,
+            )
+            scheduler.step(val_loss)
+            qwk = float(val_metrics["qwk"])
+            improved = is_better(qwk, val_loss, best_qwk, best_loss, cfg.qwk_tolerance)
+            if improved:
+                best_qwk = qwk
+                best_loss = val_loss
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+
+            lr_now = float(optimizer.param_groups[0]["lr"])
+            row = {
+                "epoch": epoch + 1,
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "lr": lr_now,
+                "bad_epochs": bad_epochs,
+                **{f"val_{k}": v for k, v in val_metrics.items()},
+            }
+            for i, thr in enumerate(val_extra.get("thresholds") or [], start=1):
+                row[f"threshold_{i}"] = float(thr)
+            rows.append(row)
+            pd.DataFrame(rows).to_csv(metrics_log_path, index=False, encoding="utf-8-sig")
+
+            print(
+                f"[ContrastOrdinal] Epoch {epoch + 1}/{cfg.epochs} "
+                f"train_loss={train_loss:.4f} val_loss={val_loss:.4f} "
+                f"QWK={val_metrics['qwk']:.4f} acc={val_metrics['accuracy']:.4f} "
+                f"MAE={val_metrics['mae']:.4f} lr={lr_now:.2e}"
             )
 
-        try:
-            for epoch in range(start_epoch, int(s3.epochs)):
-                tr_loss = train_epoch(
-                    model=model,
-                    dataloader=train_loader,
-                    criterion=criterion,
-                    optimizer=optimizer,
-                    device=device,
-                    epoch=epoch,
-                    grad_clip=float(s3.grad_clip),
-                    scaler=None,
-                    use_amp=False,
-                    accumulation_steps=int(s3.accumulation_steps),
-                )
-                va_loss, va_acc, vm = validate(model, val_loader, criterion, device, num_classes=int(s3.num_classes))
-                scheduler.step(va_loss)
-                qwk = float(vm.get("qwk", 0.0))
-                lr_now = optimizer.param_groups[0]["lr"]
-                print(
-                    f"  [{fold_tag}] Epoch {epoch+1}/{s3.epochs} | "
-                    f"train_loss={tr_loss:.4f} val_loss={va_loss:.4f} val_acc={va_acc:.4f} | "
-                    f"Macro-F1={vm['macro_f1']:.4f} QWK={vm['qwk']:.4f} MAE={vm['mae']:.4f} RMSE={vm['rmse']:.4f} R²={vm['r2']:.4f} | "
-                    f"lr={lr_now:.2e}"
-                )
-                with open(txt_path, "a", encoding="utf-8") as f:
-                    ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    f.write(
-                        f"[{ts}] {fold_tag} Epoch {epoch+1}/{s3.epochs} "
-                        f"train_loss={tr_loss:.6f} val_loss={va_loss:.6f} val_acc={va_acc:.6f} "
-                        f"macro_f1={vm['macro_f1']:.6f} qwk={vm['qwk']:.6f} mae={vm['mae']:.6f} rmse={vm['rmse']:.6f} r2={vm['r2']:.6f} "
-                        f"lr={lr_now:.8f}\n"
-                    )
+            if writer is not None:
+                writer.add_scalar("Loss/Train", train_loss, epoch)
+                writer.add_scalar("Loss/Val", val_loss, epoch)
+                writer.add_scalar("Metrics/QWK", val_metrics["qwk"], epoch)
+                writer.add_scalar("Metrics/Accuracy", val_metrics["accuracy"], epoch)
+                writer.add_scalar("Metrics/MAE", val_metrics["mae"], epoch)
+                writer.add_scalar("LR", lr_now, epoch)
 
-                if tb_writer is not None:
-                    tb_writer.add_scalar("Loss/Train", tr_loss, epoch)
-                    tb_writer.add_scalar("Loss/Val", va_loss, epoch)
-                    tb_writer.add_scalar("Metrics/Val_Acc", va_acc, epoch)
-                    tb_writer.add_scalar("Metrics/MacroF1", float(vm["macro_f1"]), epoch)
-                    tb_writer.add_scalar("Metrics/QWK", float(vm["qwk"]), epoch)
-                    tb_writer.add_scalar("Metrics/MAE", float(vm["mae"]), epoch)
-                    tb_writer.add_scalar("Metrics/RMSE", float(vm["rmse"]), epoch)
-                    tb_writer.add_scalar("Metrics/R2", float(vm["r2"]), epoch)
-                    tb_writer.add_scalar("R2/Val", float(vm["r2"]), epoch)
-                    tb_writer.add_scalar("LR", float(lr_now), epoch)
-
-                # 早停棘轮：先记录“是否创全局新低/新高”，并更新棘轮（对齐 stage3）
-                prev_abs_loss = absolute_lowest_loss
-                prev_abs_qwk = absolute_best_qwk
-                loss_improved = va_loss < absolute_lowest_loss
-                qwk_improved = qwk > absolute_best_qwk
-                if loss_improved:
-                    absolute_lowest_loss = va_loss
-                if qwk_improved:
-                    absolute_best_qwk = qwk
-
-                prev_best_qwk = best_qwk
-                prev_best_loss = best_loss
-                is_best, reason = _dual_metric_is_better(
-                    qwk,
-                    va_loss,
-                    best_qwk,
-                    best_loss,
-                    float(s3.early_stop_qwk_tolerance),
-                )
-
-                stop = False
-                if is_best:
-                    if reason == "qwk_up":
-                        print(
-                            f"    [best] QWK 创新高: {prev_best_qwk:.4f} -> {qwk:.4f} "
-                            f"(tol={float(s3.early_stop_qwk_tolerance)})"
-                        )
-                    elif reason == "qwk_flat_loss_down":
-                        print(
-                            f"    [best] QWK 持平({qwk:.4f})，val_loss 下降: "
-                            f"{prev_best_loss:.4f} -> {va_loss:.4f}"
-                        )
-                    elif reason == "init":
-                        print(f"    [best] 首轮基准 QWK={qwk:.4f} val_loss={va_loss:.4f}")
-                    best_qwk = qwk
-                    best_loss = va_loss
-                    early_stop_counter = 0
-                elif es_patience > 0:
-                    if loss_improved or qwk_improved:
-                        early_stop_counter = 0
-                        parts: list[str] = []
-                        if loss_improved:
-                            if prev_abs_loss < float("inf"):
-                                parts.append(
-                                    f"val_loss 全局新低 ({va_loss:.4f} < {prev_abs_loss:.4f})"
-                                )
-                            else:
-                                parts.append(f"val_loss 首记 ({va_loss:.4f})")
-                        if qwk_improved:
-                            if prev_abs_qwk > float("-inf"):
-                                parts.append(f"QWK 全局新高 ({qwk:.4f} > {prev_abs_qwk:.4f})")
-                            else:
-                                parts.append(f"QWK 首记 ({qwk:.4f})")
-                        print(f"    早停计数已清零（{'；'.join(parts)}）")
-                    else:
-                        early_stop_counter += 1
-                        print(
-                            f"    早停计数: {early_stop_counter}/{es_patience} "
-                            f"（未创全局最低 val_loss 且未创全局最高 QWK）"
-                        )
-                        if early_stop_counter >= es_patience:
-                            stop = True
-
-                if is_best:
-                    save_ckpt(
-                        best_path,
-                        model=model,
-                        optimizer=optimizer,
-                        scheduler=scheduler,
-                        epoch=epoch,
-                        val_loss=va_loss,
-                        val_acc=va_acc,
-                        val_qwk=qwk,
-                        meta={
-                            "kind": "best",
-                            "fold_id": fold_id,
-                            "fold_tag": fold_tag,
-                            "best_qwk": best_qwk,
-                            "best_loss": best_loss,
-                            "early_stop_metric": "qwk_loss_dual",
-                            "early_stop_num_bad_epochs": early_stop_counter,
-                            "es_absolute_lowest_loss": absolute_lowest_loss,
-                            "es_absolute_best_qwk": absolute_best_qwk,
-                            "stage3_config": args.stage3_config,
-                            "contrast_config": args.contrast_config,
-                        },
-                    )
-                    print(
-                        f"  ✅ [{fold_tag}] best -> {best_path} (QWK={best_qwk:.4f} val_loss={best_loss:.4f})"
-                    )
-
-                save_ckpt(
-                    last_path,
+            ck_metrics = {
+                "loss": val_loss,
+                **val_metrics,
+                "best_qwk": best_qwk,
+                "best_loss": best_loss,
+                "bad_epochs": bad_epochs,
+                "thresholds": val_extra.get("thresholds"),
+            }
+            if improved:
+                save_checkpoint(
+                    best_path,
                     model=model,
                     optimizer=optimizer,
                     scheduler=scheduler,
                     epoch=epoch,
-                    val_loss=va_loss,
-                    val_acc=va_acc,
-                    val_qwk=qwk,
-                    meta={
-                        "kind": "last",
-                        "fold_id": fold_id,
-                        "fold_tag": fold_tag,
-                        "best_qwk": best_qwk,
-                        "best_loss": best_loss,
-                        "early_stop_metric": "qwk_loss_dual",
-                        "early_stop_num_bad_epochs": early_stop_counter,
-                        "es_absolute_lowest_loss": absolute_lowest_loss,
-                        "es_absolute_best_qwk": absolute_best_qwk,
-                        "stage3_config": args.stage3_config,
-                        "contrast_config": args.contrast_config,
-                    },
+                    metrics=ck_metrics,
+                    cfg_meta=meta,
+                    scaler=scaler,
+                    kind="best",
+                )
+                write_json(
+                    os.path.join(log_dir, "contrast_ordinal_best_val.json"),
+                    {"epoch": epoch + 1, "metrics": ck_metrics, "extra": val_extra},
+                )
+                print(f"[ContrastOrdinal] best -> {best_path}")
+            save_checkpoint(
+                last_path,
+                model=model,
+                optimizer=optimizer,
+                scheduler=scheduler,
+                epoch=epoch,
+                metrics=ck_metrics,
+                cfg_meta=meta,
+                scaler=scaler,
+                kind="last",
+            )
+
+            if cfg.save_every_epochs > 0 and (epoch + 1) % cfg.save_every_epochs == 0:
+                save_checkpoint(
+                    os.path.join(save_dir, f"contrast_ordinal_epoch{epoch + 1:04d}.pth"),
+                    model=model,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    epoch=epoch,
+                    metrics=ck_metrics,
+                    cfg_meta=meta,
+                    scaler=scaler,
+                    kind="epoch",
                 )
 
-                if stop:
-                    print(
-                        f"    早停：连续 {es_patience} 个 epoch 未出现全局新低 val_loss 且未出现全局新高 QWK。"
-                    )
-                    break
-        finally:
-            if tb_writer is not None:
-                tb_writer.close()
+            if cfg.early_stop_enabled and bad_epochs >= cfg.early_stop_patience:
+                print(f"[ContrastOrdinal] early stop after {bad_epochs} bad epochs")
+                break
+    finally:
+        if writer is not None:
+            writer.close()
 
-        return float(best_qwk), float(best_loss), float(va_acc)
+    if os.path.isfile(best_path):
+        best_ckpt = load_checkpoint(best_path, model=model, device=device)
+    else:
+        best_ckpt = {}
+    best_thresholds = None
+    if isinstance(best_ckpt, dict):
+        best_metrics = best_ckpt.get("metrics", {}) or {}
+        if best_metrics.get("thresholds") is not None:
+            best_thresholds = np.asarray(best_metrics["thresholds"], dtype=np.float32)
 
-    # --- K 折：复用 stage3 的划分方式 ---
-    df_master = load_master_dataframe_for_kfold(
-        s3.csv_path,
-        s3.train_csv,
-        s3.val_csv,
-        s3.image_path_col,
-        s3.label_col,
+    test_loss, test_metrics, test_extra, test_preds = evaluate(
+        model=model,
+        loader=test_loader,
+        criterion=criterion,
+        device=device,
+        num_classes=cfg.num_classes,
+        label_offset=cfg.label_offset,
+        desc="[contrast test]",
+        collect_rows=True,
+        thresholds=best_thresholds,
     )
-    all_paths, y = collect_paths_labels_from_dataframe(
-        df_master,
-        images_dir=s3.images_dir,
-        path_col=s3.image_path_col,
-        label_col=s3.label_col,
-        num_classes=s3.num_classes,
-        label_offset=s3.label_offset,
-        drop_missing_images=s3.drop_missing_images,
+    test_payload = {
+        "timestamp": dt.datetime.now().isoformat(timespec="seconds"),
+        "loss": test_loss,
+        "metrics": test_metrics,
+        "extra": test_extra,
+        "checkpoint": best_path,
+    }
+    write_json(os.path.join(log_dir, "contrast_ordinal_test_metrics.json"), test_payload)
+    if test_preds is not None:
+        test_preds.to_csv(os.path.join(log_dir, "contrast_ordinal_test_predictions.csv"), index=False, encoding="utf-8-sig")
+    print(
+        f"[ContrastOrdinal] TEST loss={test_loss:.4f} QWK={test_metrics['qwk']:.4f} "
+        f"acc={test_metrics['accuracy']:.4f} MAE={test_metrics['mae']:.4f}"
     )
-    n = len(y)
-    if n < int(s3.k_folds):
-        raise ValueError(f"样本数 {n} 小于折数 k_folds={s3.k_folds}")
-    X_idx = np.arange(n)
-    y_arr = np.asarray(y, dtype=np.int64)
-
-    from sklearn.model_selection import StratifiedKFold
-
-    splitter = StratifiedKFold(n_splits=int(s3.k_folds), shuffle=True, random_state=int(s3.seed))
-    fold_results: list[tuple[int, float, float, float]] = []
-
-    for fold_id, (train_idx, val_idx) in enumerate(splitter.split(X_idx, y_arr), start=1):
-        fold_tag = f"Fold {fold_id}/{s3.k_folds}"
-        print("=" * 60)
-        print(fold_tag)
-        print("=" * 60)
-        train_loader, val_loader = build_stage3_image_loaders_from_indices(
-            all_paths,
-            y_arr,
-            train_idx=np.asarray(train_idx),
-            val_idx=np.asarray(val_idx),
-            batch_size=s3.batch_size,
-            num_workers=s3.num_workers,
-            use_color_jitter=s3.use_color_jitter,
-            persistent_workers=s3.persistent_workers,
-        )
-        bq, bl, ba = train_one_fold(fold_tag=fold_tag, train_loader=train_loader, val_loader=val_loader, fold_id=fold_id)
-        fold_results.append((fold_id, bq, bl, ba))
-        print(f"  [{fold_tag}] 结束 best_QWK={bq:.4f} best_acc={ba:.4f} best_loss={bl:.4f}")
-
-    qwks = [r[1] for r in fold_results]
-    losses = [r[2] for r in fold_results]
-    accs = [r[3] for r in fold_results]
-    summary = (
-        f"[Contrast] {s3.k_folds}-Fold 汇总: "
-        f"QWK mean={float(np.mean(qwks)):.4f} std={float(np.std(qwks)):.4f} | "
-        f"acc mean={float(np.mean(accs)):.4f} std={float(np.std(accs)):.4f} | "
-        f"loss mean={float(np.mean(losses)):.4f}"
-    )
-    print("=" * 60)
-    print(summary)
-    for fid, bq, bl, ba in fold_results:
-        print(f"  Fold {fid}: best_QWK={bq:.4f} best_acc={ba:.4f} best_loss={bl:.4f}")
-    print("=" * 60)
-
-    cv_summary_path = os.path.join(args.log_dir, "contrast_cv_summary.txt")
-    with open(cv_summary_path, "w", encoding="utf-8") as f:
-        f.write(summary + "\n")
-        for fid, bq, bl, ba in fold_results:
-            f.write(f"Fold {fid}: best_qwk={bq:.6f} best_acc={ba:.6f} best_loss={bl:.6f}\n")
-    with open(txt_path, "a", encoding="utf-8") as f:
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        f.write(f"[{ts}] {summary}\n")
-        f.write(f"  明细已写入: {cv_summary_path}\n")
+    print(f"[ContrastOrdinal] best_path={best_path}")
+    print(f"[ContrastOrdinal] last_path={last_path}")
 
 
 if __name__ == "__main__":
     main()
-
